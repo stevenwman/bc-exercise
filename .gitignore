@@ -1,0 +1,18 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+checkpoints/*
+datasets/*
+/wandb
+test.ipynb
+
+# dexjoco upstream clone: NOT tracked here. See docs/OVERVIEW.md "Sim setup" —
+# clone brave-eai/dexjoco @ 8d23b0f and apply patches/dexjoco-numpy2-compat.patch
+dexjoco/
