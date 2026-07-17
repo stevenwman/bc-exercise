@@ -138,25 +138,27 @@ class ConditionalUNet1D(nn.Module):
     """
 
     act_dim: int = 22
+    dims: tuple = (256, 512, 1024)   # channel ladder; capacity knob
 
     @nn.compact
     def __call__(self, x: jnp.ndarray, cond: jnp.ndarray) -> jnp.ndarray:
-        h = FiLMResBlock1D(c_out=256)(x, cond)                       # [B, 16, 256]
+        d0, d1, d2 = self.dims
+        h = FiLMResBlock1D(c_out=d0)(x, cond)                        # [B, 16, d0]
         skip0 = h
-        h = nn.Conv(256, (3,), strides=(2,))(h)                      # [B,  8, 256]
-        h = FiLMResBlock1D(c_out=512)(h, cond)                       # [B,  8, 512]
+        h = nn.Conv(d0, (3,), strides=(2,))(h)                       # [B,  8, d0]
+        h = FiLMResBlock1D(c_out=d1)(h, cond)                        # [B,  8, d1]
         skip1 = h
-        h = nn.Conv(512, (3,), strides=(2,))(h)                      # [B,  4, 512]
+        h = nn.Conv(d1, (3,), strides=(2,))(h)                       # [B,  4, d1]
 
-        h = FiLMResBlock1D(c_out=1024)(h, cond)                      # [B,  4, 1024]
-        h = FiLMResBlock1D(c_out=1024)(h, cond)                      # [B,  4, 1024]
+        h = FiLMResBlock1D(c_out=d2)(h, cond)                        # [B,  4, d2]
+        h = FiLMResBlock1D(c_out=d2)(h, cond)                        # [B,  4, d2]
 
-        h = nn.ConvTranspose(512, (4,), strides=(2,))(h)             # [B,  8, 512]
-        h = jnp.concatenate([h, skip1], axis=-1)                     # [B,  8, 1024]
-        h = FiLMResBlock1D(c_out=512)(h, cond)                       # [B,  8, 512]
-        h = nn.ConvTranspose(256, (4,), strides=(2,))(h)             # [B, 16, 256]
-        h = jnp.concatenate([h, skip0], axis=-1)                     # [B, 16, 512]
-        h = FiLMResBlock1D(c_out=256)(h, cond)                       # [B, 16, 256]
+        h = nn.ConvTranspose(d1, (4,), strides=(2,))(h)              # [B,  8, d1]
+        h = jnp.concatenate([h, skip1], axis=-1)                     # [B,  8, 2*d1]
+        h = FiLMResBlock1D(c_out=d1)(h, cond)                        # [B,  8, d1]
+        h = nn.ConvTranspose(d0, (4,), strides=(2,))(h)              # [B, 16, d0]
+        h = jnp.concatenate([h, skip0], axis=-1)                     # [B, 16, 2*d0]
+        h = FiLMResBlock1D(c_out=d0)(h, cond)                        # [B, 16, d0]
 
         # zero-init head: velocity starts at 0, learns from there (v1 tradition)
         return nn.Conv(self.act_dim, (1,),
@@ -180,6 +182,7 @@ class VisionVelocityNet(nn.Module):
     """
 
     t_dim: int = 128
+    unet_dims: tuple = (256, 512, 1024)
 
     @nn.compact
     def __call__(self, x_t: jnp.ndarray, t: jnp.ndarray, obs: dict) -> jnp.ndarray:
@@ -197,7 +200,7 @@ class VisionVelocityNet(nn.Module):
         temb = nn.silu(nn.Dense(self.t_dim)(temb))
 
         cond = jnp.concatenate([temb, g], axis=-1)          # [B, 2222]
-        return ConditionalUNet1D(act_dim=x_t.shape[-1])(x_t, cond)
+        return ConditionalUNet1D(act_dim=x_t.shape[-1], dims=self.unet_dims)(x_t, cond)
 
 
 # ======================================================================

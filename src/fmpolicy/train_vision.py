@@ -37,8 +37,8 @@ class Config:
     # --- problem definition [CORRECTNESS-CRITICAL: must match cache + eval] ---
     horizon: int = 16         # predicted chunk length (exec count is an eval knob)
     n_obs: int = 2            # stacked obs frames (k-1, k)
-    action_dim: int = 22
-    proprio_dim: int = 23     # LeRobot obs.state = proprio only (no privileged dims!)
+    action_dim: int = 0       # 0 = inferred from cache (22 single-arm, 44 bimanual)
+    proprio_dim: int = 0      # 0 = inferred from cache (23 single-arm, 46 bimanual)
 
     # --- optimization [TUNABLE] ---
     steps: int = 100_000      # reference trained ~500 epochs (~200k steps at B=64);
@@ -49,6 +49,12 @@ class Config:
     ema_decay: float = 0.9999 # reference value; window ~10k steps
 
     # --- augmentation [TUNABLE] ---
+    unet_dims: tuple = (256, 512, 1024)  # UNet channel ladder [capacity knob;
+                              #   v1 lesson: capacity x steps is a joint lever]
+    rich_aug: bool = False    # GPU-side domain-rand suite (gpu_aug.rich_aug_gpu):
+                              #   crop0.9+resize-back, rot ±5°, gamma, reflectance,
+                              #   hue/sat/val, salt&pepper. Mutually exclusive with
+                              #   crop (encoder sees full 96px; eval uses raw frames).
     crop: int = 0             # 0 = off; 76 = random-crop 96->76 (train) +
                               #   center-crop (eval). Translation robustness;
                               #   reference: neutral on water, dominant on fine-manip.
@@ -149,6 +155,11 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=None)
     p.add_argument("--crop", type=int, default=None)
     p.add_argument("--batch", type=int, default=None)
+    p.add_argument("--horizon", type=int, default=None)
+    p.add_argument("--n-obs", type=int, default=None, dest="n_obs")
+    p.add_argument("--unet-dims", type=str, default=None,
+                   help="comma-separated channel ladder, e.g. 384,768,1536")
+    p.add_argument("--rich-aug", action="store_true")
     p.add_argument("--n-ckpts", type=int, default=None, dest="n_ckpts")
     p.add_argument("--out", type=Path, default=Path("checkpoints/vis_fm"))
     p.add_argument("--wandb", action="store_true", help="log metrics to wandb (project flow-exercise)")
@@ -161,19 +172,33 @@ def main() -> None:
     print(f"run dir: {args.out}")
 
     cfg = Config()
-    for k in ("steps", "crop", "batch", "n_ckpts"):
+    for k in ("steps", "crop", "batch", "horizon", "n_obs", "n_ckpts"):
         v = getattr(args, k)
         if v is not None:
             setattr(cfg, k, v)
+    if args.unet_dims is not None:
+        cfg.unet_dims = tuple(int(x) for x in args.unet_dims.split(","))
+    if args.rich_aug:
+        cfg.rich_aug = True
+        assert cfg.crop == 0, "rich_aug replaces crop; do not combine"
 
-    run_cfg = {**asdict(cfg), "policy": "fm", "model": "vision_unet"}
+    train, val, stats = make_datasets(args.cache, cfg)
+    cfg.action_dim = cfg.action_dim or train.action.shape[1]
+    cfg.proprio_dim = cfg.proprio_dim or train.state.shape[1]
+    print(f"train {len(train)} samples / val {len(val)} samples  "
+          f"(action {cfg.action_dim}d, proprio {cfg.proprio_dim}d)")
+
+    # run_cfg is built AFTER dim inference — it becomes config.json, which eval
+    # uses to rebuild the network. Zeros here would brick the checkpoint.
+    cache_attrs = zarr.open(str(args.cache), mode="r").attrs
+    run_cfg = {**asdict(cfg), "policy": "fm", "model": "vision_unet",
+               "env_name": cache_attrs.get("task", args.cache.name),
+               "cameras": list(cache_attrs.get("cameras",
+                   ["observation.images.front", "observation.images.wrist"]))}
     wb = None
     if args.wandb:
         import wandb as wb
         wb.init(project="flow-exercise", name=args.out.name, config=run_cfg)
-
-    train, val, stats = make_datasets(args.cache, cfg)
-    print(f"train {len(train)} samples / val {len(val)} samples")
 
     # fixed eval batch (constant shapes)
     ev_rng = np.random.default_rng(cfg.seed)
@@ -182,7 +207,7 @@ def main() -> None:
     ev_obs = {k: jnp.asarray(v) for k, v in ev_obs_np.items()}
     ev_target = unnormalize(ev_chunks, stats["action"])
 
-    model = VisionVelocityNet()
+    model = VisionVelocityNet(unet_dims=tuple(cfg.unet_dims))
     key = jax.random.PRNGKey(cfg.seed)
     key, k_init = jax.random.split(key)
     dummy_obs = {k: jnp.asarray(v[:1]) for k, v in ev_obs_np.items()}
@@ -198,6 +223,10 @@ def main() -> None:
 
     @jax.jit
     def train_step(params, ema, opt_state, key, obs, chunks):
+        if cfg.rich_aug:
+            from fmpolicy.gpu_aug import rich_aug_gpu
+            key, k_aug = jax.random.split(key)
+            obs = {**obs, "imgs": rich_aug_gpu(obs["imgs"], k_aug)}  # float [0,255]; model /255 handles it
         loss_fn = lambda p: P.fm_loss(model.apply, p, key, chunks, obs)
         loss, grads = jax.value_and_grad(loss_fn)(params)
         gnorm = optax.global_norm(grads)
@@ -268,14 +297,20 @@ def main() -> None:
                 wb.log({"val_loss": vloss, "sampler_mse": mse, "sampled_std": sstd,
                         "clamp_frac": clamp}, step=step)
             # rolling checkpoint each eval: crash-safe + enables mid-run curves
+            # (params.msgpack = EMA; params_raw.msgpack = un-averaged weights —
+            #  reference repo graded raw, and EMA 0.9999 lags ~10k steps)
             (args.out / "params.msgpack").write_bytes(serialization.to_bytes(ema))
+            (args.out / "params_raw.msgpack").write_bytes(serialization.to_bytes(params))
 
         snap_every = max(1, cfg.steps // cfg.n_ckpts)
         if step % snap_every == 0:
             (args.out / f"params_{step:06d}.msgpack").write_bytes(
                 serialization.to_bytes(ema))
+            (args.out / f"params_raw_{step:06d}.msgpack").write_bytes(
+                serialization.to_bytes(params))
 
     (args.out / "params.msgpack").write_bytes(serialization.to_bytes(ema))
+    (args.out / "params_raw.msgpack").write_bytes(serialization.to_bytes(params))
     save_stats(stats, args.out / "stats.json")
     (args.out / "config.json").write_text(json.dumps(run_cfg, indent=2))
     if wb:

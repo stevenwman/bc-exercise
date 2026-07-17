@@ -26,8 +26,16 @@ import numpy as np
 import pyarrow.parquet as pq
 import zarr
 
-CAMERAS = ["observation.images.front", "observation.images.wrist"]
 RES = 96
+
+
+def detect_cameras(root: Path) -> list[str]:
+    """Camera feature names from info.json, in file order (order defines the
+    channel layout of the cache and therefore of the trained model — it is
+    recorded in zarr attrs and must be reproduced at eval)."""
+    import json
+    info = json.loads((root / "meta/info.json").read_text())
+    return [k for k, v in info["features"].items() if v["dtype"] == "video"]
 
 
 def load_meta(root: Path):
@@ -97,7 +105,8 @@ def main() -> None:
 
     eps = load_meta(args.src)
     n_frames = int(eps["dataset_to_index"].max())
-    print(f"{len(eps)} episodes, {n_frames} frames")
+    cameras = detect_cameras(args.src)
+    print(f"{len(eps)} episodes, {n_frames} frames, cameras: {cameras}")
 
     data_files = sorted((args.src / "data").rglob("*.parquet"))
     tbl = pq.read_table(data_files[0]) if len(data_files) == 1 else \
@@ -105,11 +114,11 @@ def main() -> None:
     assert tbl.num_rows == n_frames, (tbl.num_rows, n_frames)
     state = np.stack(tbl["observation.state"].to_numpy(zero_copy_only=False)).astype(np.float32)
     action = np.stack(tbl["action"].to_numpy(zero_copy_only=False)).astype(np.float32)
-    assert state.shape == (n_frames, 23) and action.shape == (n_frames, 22), \
-        (state.shape, action.shape)
+    assert state.shape[0] == n_frames and action.shape[0] == n_frames
+    print(f"state dim {state.shape[1]}, action dim {action.shape[1]}")
 
-    imgs = np.zeros((n_frames, len(CAMERAS), RES, RES, 3), dtype=np.uint8)
-    for ci, cam in enumerate(CAMERAS):
+    imgs = np.zeros((n_frames, len(cameras), RES, RES, 3), dtype=np.uint8)
+    for ci, cam in enumerate(cameras):
         imgs[:, ci] = decode_camera(args.src, eps, cam, n_frames)
 
     # cheap content sanity: frames must not be black/constant
@@ -118,8 +127,11 @@ def main() -> None:
 
     args.dst.mkdir(parents=True, exist_ok=True)
     z = zarr.open(str(args.dst), mode="w")
+    z.attrs["task"] = args.src.name          # e.g. "fold_glasses" — flows into
+    z.attrs["source"] = str(args.src)        # checkpoint config for eval routing
+    z.attrs["cameras"] = cameras             # channel order of imgs axis 1
     arrays = {
-        "imgs": (imgs, (256, len(CAMERAS), RES, RES, 3)),
+        "imgs": (imgs, (256, len(cameras), RES, RES, 3)),
         "state": (state, None),
         "action": (action, None),
         "episode_ends": (eps["dataset_to_index"].to_numpy().astype(np.int64), None),

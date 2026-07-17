@@ -33,10 +33,22 @@ MAX_STEPS = 2000  # guard: env terminates itself at 1000
 
 
 def rotvec_to_env_action(action: np.ndarray) -> np.ndarray:
-    """[xyz(3), rotvec(3), hand(16)] -> [xyz(3), quat(4, scalar-first), hand(16)]."""
+    """Single-arm: [xyz, rotvec, hand16](22) -> [xyz, quat(sf), hand16](23)."""
     xyz, rotvec, hand = action[:3], action[3:6], action[6:22]
     quat = R.from_rotvec(rotvec).as_quat(scalar_first=True)
     return np.concatenate([xyz, quat, hand])
+
+
+def rotvec_to_env_action_dual(action: np.ndarray) -> np.ndarray:
+    """Dual-arm: [r_xyz, r_rv, r_hand16, l_xyz, l_rv, l_hand16](44)
+    -> [r_xyz, r_quat, l_xyz, l_quat, r_hand16, l_hand16](46).
+    NOTE the layout change: hand blocks move to the END (mirrors upstream
+    DexJoCoOpenPIEnv._process_action)."""
+    r_xyz, r_rv, r_hand = action[:3], action[3:6], action[6:22]
+    l_xyz, l_rv, l_hand = action[22:25], action[25:28], action[28:44]
+    r_quat = R.from_rotvec(r_rv).as_quat(scalar_first=True)
+    l_quat = R.from_rotvec(l_rv).as_quat(scalar_first=True)
+    return np.concatenate([r_xyz, r_quat, l_xyz, l_quat, r_hand, l_hand])
 
 
 def resize96(img: np.ndarray) -> np.ndarray:
@@ -53,7 +65,8 @@ def center_crop(img: np.ndarray, size: int) -> np.ndarray:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("ckpt", type=Path)
-    p.add_argument("--env-name", default="water_plant")
+    p.add_argument("--env-name", default=None,
+                   help="default: env recorded in the checkpoint's config.json")
     p.add_argument("--episodes", type=int, default=50)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--n-steps", type=int, default=10, help="Euler steps")
@@ -71,8 +84,13 @@ def main() -> None:
     args = p.parse_args()
 
     cfg = json.loads((args.ckpt / "config.json").read_text())
+    if args.env_name is None:
+        args.env_name = cfg.get("env_name", "water_plant")
+        print(f"env from checkpoint config: {args.env_name}")
     model_type = cfg.get("model", "state")
     horizon = cfg["horizon"]
+    act_dim = cfg.get("action_dim") or ACTION_DIM   # 22 single-arm, 44 bimanual
+    to_env_action = rotvec_to_env_action if act_dim == 22 else rotvec_to_env_action_dual
     stats = load_stats(args.ckpt / "stats.json")
 
     # ---------------------------------------------------------------- model
@@ -81,11 +99,14 @@ def main() -> None:
         n_obs = cfg["n_obs"]
         crop = cfg.get("crop", 0)
         img_size = crop if crop else 96
-        model = VisionVelocityNet()
-        dummy_obs = {"imgs": jnp.zeros((1, n_obs, 2, img_size, img_size, 3), dtype=jnp.uint8),
+        model = VisionVelocityNet(unet_dims=tuple(cfg.get("unet_dims", (256, 512, 1024))))
+        cam_keys = [c.split(".")[-1] for c in cfg.get(
+            "cameras", ["observation.images.front", "observation.images.wrist"])]
+        dummy_obs = {"imgs": jnp.zeros((1, n_obs, len(cam_keys), img_size, img_size, 3),
+                                       dtype=jnp.uint8),
                      "proprio": jnp.zeros((1, n_obs, cfg["proprio_dim"]))}
         template = model.init(jax.random.PRNGKey(0),
-                              jnp.zeros((1, horizon, ACTION_DIM)), jnp.zeros(1), dummy_obs)
+                              jnp.zeros((1, horizon, act_dim)), jnp.zeros(1), dummy_obs)
         need_cameras = True
     else:
         policy = cfg["policy"]
@@ -93,9 +114,9 @@ def main() -> None:
         state_dim = cfg.get("state_dim", 38)
         if policy == "fm":
             model = VelocityMLP(hidden=hidden, n_blocks=n_blocks)
-            dummy = (jnp.zeros((1, horizon, ACTION_DIM)), jnp.zeros(1), jnp.zeros((1, state_dim)))
+            dummy = (jnp.zeros((1, horizon, act_dim)), jnp.zeros(1), jnp.zeros((1, state_dim)))
         else:
-            model = RegressionMLP(horizon=horizon, action_dim=ACTION_DIM,
+            model = RegressionMLP(horizon=horizon, action_dim=act_dim,
                                   hidden=hidden, n_blocks=n_blocks)
             dummy = (jnp.zeros((1, state_dim)),)
         template = model.init(jax.random.PRNGKey(0), *dummy)
@@ -109,7 +130,7 @@ def main() -> None:
         if model_type == "state" and cfg["policy"] == "regr":
             return model.apply(params, cond)
         return euler_sample(model.apply, params, key, cond,
-                            (1, horizon, ACTION_DIM), n_steps=args.n_steps)
+                            (1, horizon, act_dim), n_steps=args.n_steps)
 
     # ---------------------------------------------------------------- env
     # The flow_exercise repo root contains a `dexjoco/` clone that shadows the
@@ -134,8 +155,7 @@ def main() -> None:
     if model_type == "vision_unet":
         def make_frame(obs) -> tuple[np.ndarray, np.ndarray]:
             """env obs -> ([2cams, S, S, 3] u8, [23] f32 normalized proprio)."""
-            frame = np.stack([resize96(np.asarray(obs["front"])),
-                              resize96(np.asarray(obs["wrist"]))])
+            frame = np.stack([resize96(np.asarray(obs[k])) for k in cam_keys])
             if crop:
                 frame = np.stack([center_crop(f, crop) for f in frame])
             proprio = np.asarray(obs["state"], dtype=np.float32).squeeze()[:cfg["proprio_dim"]]
@@ -182,7 +202,7 @@ def main() -> None:
 
             done = False
             for act in chunk[:args.exec_steps]:
-                obs, _, terminated, truncated, info = env.step(rotvec_to_env_action(act))
+                obs, _, terminated, truncated, info = env.step(to_env_action(act))
                 steps += 1
                 if model_type == "vision_unet":
                     buf.append(make_frame(obs))       # history updates EVERY step
@@ -204,13 +224,18 @@ def main() -> None:
     rate = num_success / n
     print(f"\n{model_type} success rate: {num_success}/{n} ({100 * rate:.1f}%)")
     if args.replay_seed is None:
+        from datetime import datetime
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         report = {"env": args.env_name, "model": model_type, "base_seed": args.seed,
                   "n_euler_steps": args.n_steps, "exec_steps": args.exec_steps,
-                  "params_file": params_path.name,
+                  "params_file": params_path.name, "datetime": stamp,
                   "success_rate": rate, "episodes": results}
         exec_tag = args.exec_steps if args.exec_steps is not None else "all"
-        out = (args.ckpt / f"eval_{args.env_name}_n{args.n_steps}_exec{exec_tag}"
-                           f"_seed{args.seed}_{num_success}of{n}.json")
+        # snapshot tag + timestamp: no two evals can ever share a filename
+        ptag = "final" if params_path.name == "params.msgpack" else \
+            params_path.stem.replace("params_", "s")
+        out = (args.ckpt / f"eval_{args.env_name}_{ptag}_n{args.n_steps}_exec{exec_tag}"
+                           f"_seed{args.seed}_{num_success}of{n}_{stamp}.json")
         out.write_text(json.dumps(report, indent=2))
         print(f"per-episode seeds saved to {out}")
 

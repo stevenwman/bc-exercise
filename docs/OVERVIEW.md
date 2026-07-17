@@ -113,8 +113,32 @@ Euler N is inert above ~15, consistent with near-straight rectified paths.
 v1→v2 on the same task and FM core: 70% → ~100% — confirms the information-
 constraint diagnosis, not an algorithm change.
 
-Next experiment queued: fold_glasses (fine-manipulation), where the reference repo
-saw crop augmentation move 13→43. Cache is built; `--crop 76` is the ablation flag.
+### v2 fold_glasses — crop ablation (evaluated 2026-07-12 ~23:00-23:59; 15 paired eps/cell)
+
+Two checkpoints, identical except `--crop 76`: `20260712-180128_fold_nocrop`,
+`20260712-224646_fold_crop76` (both 100k steps).
+
+| exec, Euler N | nocrop | crop76 |
+|---|---|---|
+| 16, 30 | 2/15 (13%) | **12/15 (80%)** |
+| 8, 30  | 3/15 | 9/15 |
+| 4, 30  | 5/15 | 8/15 |
+| 2, 30  | 2/15 | 10/15 |
+| 4, 50  | 5/15 | 4/15 |
+
+Findings: (1) crop is decisive on fine-manipulation — pooled 23% → 57%, best cell
+13% → 80%. On water_plant crop was neutral — augmentation pays in proportion to
+how binding the precision constraint is. **Cross-repo comparison caveat
+(2026-07-14): the reference repo caps episodes at 500 steps (single-arm; 900
+dual); our evals run to the env's native limit (fold: 1200). 20 of our 39
+confirmed successes finish after step 500 — under a matched 500-step protocol our
+78% is 38%, i.e. PARITY with their 43%, not an improvement. Always match episode
+caps before comparing SR across codebases.** (2) With good features the
+exec ordering FLIPS: nocrop peaked at exec 4 (reactivity compensating for weak
+localization), crop peaks at exec 16 (commitment). Knob verdicts are
+regime-conditional. (3) Middle crop cells and the N30-vs-N50 gap are within n=15
+noise. Headline cell CONFIRMED at 50 episodes (2026-07-13): **39/50 = 78%**
+(crop76, exec 16, Euler 30).
 
 ---
 
