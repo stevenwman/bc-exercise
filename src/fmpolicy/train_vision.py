@@ -81,12 +81,18 @@ class WindowDataset:
     chunks near episode END repeat the last action (same clamp trick as v1).
     """
 
-    def __init__(self, cache: Path, cfg: Config, train: bool):
+    def __init__(self, cache: Path, cfg: Config, train: bool, shared=None):
         z = zarr.open(str(cache), mode="r")
-        self.imgs = z["imgs"][:]                       # [N, 2, 96, 96, 3] u8, in RAM (~1.5GB)
-        state = z["state"][:]                          # [N, 23]
-        action = z["action"][:]                        # [N, 22]
-        ends = z["episode_ends"][:]                    # [E]
+        # share the big image array between train/val instances: it can be
+        # several GB and this machine has 30GB RAM — never load it twice
+        if shared is not None:
+            self.imgs, state, action, ends = shared
+        else:
+            self.imgs = z["imgs"][:]                   # [N, n_cams, R, R, 3] u8, in RAM
+            state = z["state"][:]
+            action = z["action"][:]
+            ends = z["episode_ends"][:]
+        self._shared = (self.imgs, state, action, ends)
         starts = np.concatenate([[0], ends[:-1]])
 
         # episode-level split, seeded — same protocol as v1
@@ -116,14 +122,15 @@ class WindowDataset:
     def batch(self, idx: np.ndarray, stats: dict, crop: int, rng: np.random.Generator | None):
         """idx [B] -> (obs dict, chunks [B, H, 22] normalized). rng!=None => random crop."""
         oi, ci = self.obs_idx[idx], self.chunk_idx[idx]
-        imgs = self.imgs[oi]                            # [B, n_obs, 2, 96, 96, 3]
+        imgs = self.imgs[oi]                            # [B, n_obs, n_cams, R, R, 3]
         if crop:
             B = len(idx)
+            res = imgs.shape[-2]
             if rng is not None:                         # train: random offsets per sample
-                ox = rng.integers(0, 96 - crop + 1, size=B)
-                oy = rng.integers(0, 96 - crop + 1, size=B)
+                ox = rng.integers(0, res - crop + 1, size=B)
+                oy = rng.integers(0, res - crop + 1, size=B)
             else:                                       # eval: center crop
-                ox = oy = np.full(B, (96 - crop) // 2)
+                ox = oy = np.full(B, (res - crop) // 2)
             out = np.empty((B, *imgs.shape[1:3], crop, crop, 3), dtype=np.uint8)
             for b in range(B):
                 out[b] = imgs[b, :, :, oy[b]:oy[b] + crop, ox[b]:ox[b] + crop]
@@ -135,7 +142,7 @@ class WindowDataset:
 
 def make_datasets(cache: Path, cfg: Config):
     train = WindowDataset(cache, cfg, train=True)
-    val = WindowDataset(cache, cfg, train=False)
+    val = WindowDataset(cache, cfg, train=False, shared=train._shared)
     # stats must come from the TRAIN split only
     tr_state = train.state[np.unique(train.obs_idx)]
     tr_action = train.action[np.unique(train.chunk_idx)]
@@ -192,6 +199,7 @@ def main() -> None:
     # uses to rebuild the network. Zeros here would brick the checkpoint.
     cache_attrs = zarr.open(str(args.cache), mode="r").attrs
     run_cfg = {**asdict(cfg), "policy": "fm", "model": "vision_unet",
+               "res": int(cache_attrs.get("res", 96)),
                "env_name": cache_attrs.get("task", args.cache.name),
                "cameras": list(cache_attrs.get("cameras",
                    ["observation.images.front", "observation.images.wrist"]))}

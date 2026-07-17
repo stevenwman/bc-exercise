@@ -51,10 +51,10 @@ def rotvec_to_env_action_dual(action: np.ndarray) -> np.ndarray:
     return np.concatenate([r_xyz, r_quat, l_xyz, l_quat, r_hand, l_hand])
 
 
-def resize96(img: np.ndarray) -> np.ndarray:
-    """[640, 640, 3] uint8 -> [96, 96, 3] uint8 (PIL bilinear, matches cache)."""
+def resize96(img: np.ndarray, res: int = 96) -> np.ndarray:
+    """[640, 640, 3] uint8 -> [res, res, 3] uint8 (PIL bilinear, matches cache)."""
     from PIL import Image
-    return np.asarray(Image.fromarray(img).resize((96, 96), Image.BILINEAR))
+    return np.asarray(Image.fromarray(img).resize((res, res), Image.BILINEAR))
 
 
 def center_crop(img: np.ndarray, size: int) -> np.ndarray:
@@ -98,7 +98,8 @@ def main() -> None:
         from fmpolicy.vision import VisionVelocityNet
         n_obs = cfg["n_obs"]
         crop = cfg.get("crop", 0)
-        img_size = crop if crop else 96
+        res = cfg.get("res", 96)
+        img_size = crop if crop else res
         model = VisionVelocityNet(unet_dims=tuple(cfg.get("unet_dims", (256, 512, 1024))))
         cam_keys = [c.split(".")[-1] for c in cfg.get(
             "cameras", ["observation.images.front", "observation.images.wrist"])]
@@ -155,7 +156,7 @@ def main() -> None:
     if model_type == "vision_unet":
         def make_frame(obs) -> tuple[np.ndarray, np.ndarray]:
             """env obs -> ([2cams, S, S, 3] u8, [23] f32 normalized proprio)."""
-            frame = np.stack([resize96(np.asarray(obs[k])) for k in cam_keys])
+            frame = np.stack([resize96(np.asarray(obs[k]), res) for k in cam_keys])
             if crop:
                 frame = np.stack([center_crop(f, crop) for f in frame])
             proprio = np.asarray(obs["state"], dtype=np.float32).squeeze()[:cfg["proprio_dim"]]

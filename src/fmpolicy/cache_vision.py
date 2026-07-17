@@ -26,7 +26,7 @@ import numpy as np
 import pyarrow.parquet as pq
 import zarr
 
-RES = 96
+RES = 96   # default; override with --res
 
 
 def detect_cameras(root: Path) -> list[str]:
@@ -46,10 +46,10 @@ def load_meta(root: Path):
     return eps
 
 
-def decode_camera(root: Path, eps, cam: str, n_frames: int) -> np.ndarray:
+def decode_camera(root: Path, eps, cam: str, n_frames: int, res: int = RES) -> np.ndarray:
     """Decode all episodes for one camera -> [N, 96, 96, 3] uint8, frame order
     matching the concatenated data rows."""
-    out = np.zeros((n_frames, RES, RES, 3), dtype=np.uint8)
+    out = np.zeros((n_frames, res, res, 3), dtype=np.uint8)
 
     # group episodes by (chunk, file) so each mp4 is opened exactly once
     by_file = defaultdict(list)
@@ -83,7 +83,7 @@ def decode_camera(root: Path, eps, cam: str, n_frames: int) -> np.ndarray:
                 lo, hi, i0, i1 = windows[wi]
                 if ts < lo - 1e-6:
                     continue          # inter-episode gap frame (shouldn't exist, but safe)
-                img = frame.to_rgb().reformat(RES, RES, interpolation="BILINEAR").to_ndarray()
+                img = frame.to_rgb().reformat(res, res, interpolation="BILINEAR").to_ndarray()
                 out[i0 + filled] = img
                 filled += 1
             # final window closes at EOF
@@ -101,6 +101,7 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("src", type=Path, help="LeRobot dataset root (contains data/ meta/ videos/)")
     p.add_argument("dst", type=Path, help="output zarr directory")
+    p.add_argument("--res", type=int, default=RES)
     args = p.parse_args()
 
     eps = load_meta(args.src)
@@ -117,9 +118,9 @@ def main() -> None:
     assert state.shape[0] == n_frames and action.shape[0] == n_frames
     print(f"state dim {state.shape[1]}, action dim {action.shape[1]}")
 
-    imgs = np.zeros((n_frames, len(cameras), RES, RES, 3), dtype=np.uint8)
+    imgs = np.zeros((n_frames, len(cameras), args.res, args.res, 3), dtype=np.uint8)
     for ci, cam in enumerate(cameras):
-        imgs[:, ci] = decode_camera(args.src, eps, cam, n_frames)
+        imgs[:, ci] = decode_camera(args.src, eps, cam, n_frames, res=args.res)
 
     # cheap content sanity: frames must not be black/constant
     sample = imgs[:: max(1, n_frames // 100)]
@@ -130,8 +131,9 @@ def main() -> None:
     z.attrs["task"] = args.src.name          # e.g. "fold_glasses" — flows into
     z.attrs["source"] = str(args.src)        # checkpoint config for eval routing
     z.attrs["cameras"] = cameras             # channel order of imgs axis 1
+    z.attrs["res"] = args.res
     arrays = {
-        "imgs": (imgs, (256, len(cameras), RES, RES, 3)),
+        "imgs": (imgs, (256, len(cameras), args.res, args.res, 3)),
         "state": (state, None),
         "action": (action, None),
         "episode_ends": (eps["dataset_to_index"].to_numpy().astype(np.int64), None),
