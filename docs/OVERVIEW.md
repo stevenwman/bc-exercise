@@ -160,6 +160,18 @@ noise. Headline cell CONFIRMED at 50 episodes (2026-07-13): **39/50 = 78%**
 - Headless speed: camera rendering disabled unless needed (`render_mode="none"`),
   realtime sleep throttle disabled (`env.unwrapped.hz = 10**9`) → ~4s/episode.
 
+### v2 bimanual family (assembly + hanoi) — floor diagnosed (2026-07-14..17)
+
+Both bimanual tasks sit at a ~5-10% floor under the recipe that gets 78-100%
+single-arm. Exhaustive knob campaign (capacity/H/steps/K/raw-EMA/snapshots/
+crop/rich-aug/n_obs/resolution/2x-demos): only capacity moved anything (0 →
+floor); 2x demos HALVED val loss with zero closed-loop change. Counterfactual
+probes (demo-prefix handover with zero-action controls; own-prefix lock-in
+re-rolls) localize the failure to OPENING-PHASE compounding drift on both
+tasks. One local optimum found: hanoi exec-K=16 → 17/50 (34%, ~3x default).
+Full trail: docs/experiments/2026-07-17-overnight-bimanual.md; distilled
+takeaways: docs/LESSONS.md.
+
 ## 3.5 Sim setup (dexjoco is NOT in this repo)
 
 The DexJoCo simulator is consumed as an external clone (gitignored; 307MB), pinned

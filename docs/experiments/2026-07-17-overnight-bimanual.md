@@ -151,6 +151,38 @@ architecture.
 H1 build+run (GPU-light) → H2 (rides along) → H3 (recache+train ~3h) → H4
 (train ~1h) → morning consolidation. Slack pings per stage.
 
+## H5 — lock-in probe on hanoi (registered 2026-07-17 ~10:30)
+
+Assembly-style demo-handover is IMPOSSIBLE on hanoi: reset samples the initial
+disk arrangement and the privileged state does not record it. Pivot: handover
+from the policy's OWN recorded rollouts (seeded reset reproducibility + bit-exact
+action replay make this valid for any task) — also closes the assembly caveat
+that demo-prefixes may exploit memorized training trajectories.
+
+Test: record 12 seeded policy rollouts on hanoi (hanoi_big ckpt, K8 N30);
+for each FAILED rollout, re-roll with fresh sampling noise from X ∈ {0.25, 0.5,
+0.75} of its own action prefix. Measure success-from-re-roll vs X.
+
+Predictions: (a) if failures lock in early (early-phase drift story), re-roll
+success is near-zero at ALL X including 0.25 — the trajectory is already off
+demo support by the first quarter; (b) if failures are late accidents, re-roll
+from 0.25-0.5 should recover at well above the from-scratch floor (~7%);
+(c) contrast with assembly's demo-handover curve (33%@25% of a GOOD prefix)
+gives the two-sided picture: recovery from good states vs damnation of own states.
+
+**Evidence (13:45):** 11 failed rollouts, fresh-noise re-rolls: 2/11 from 25%,
+1/11 from 50%, 1/11 from 75% — all ≈ from-scratch floor. Prediction (a)
+confirmed: hanoi failures lock in during the opening phase; own-trajectory
+prefixes carry no usable progress. Two-sided agreement with assembly (recovery
+from good prefixes + non-recovery from own prefixes).
+
+**Hanoi local optimization (same day):** exec row K2/K4/K8/K16 = 1/30, 2/30,
+2/30, 5/30; val-min snapshot 0/30. K16 n=50 confirm: **17/50 (34%)** — with the
+5/30 preview, true rate ~25-30%; vs K8's 2/30, p≈0.004. HANOI HEADLINE: K16
+long-commitment triples the default. Interpretation: fewer replans = less
+sampling churn during the vulnerable opening; consistent with early-drift
+mechanism, but the remedy is task-specific (K16 never helped assembly).
+
 ## Infrastructure incident log
 - H4 launch delayed ~7h: a "wait for GPU free" shell loop self-matched its own
   pgrep pattern (SECOND occurrence of this exact bug this week — the first
