@@ -4,10 +4,12 @@ Fill in the pseudo-steps. Run `python -m fmpolicy.data <dataset_root>` to
 execute the self-test at the bottom.
 """
 
-from pathlib import Path
 import json
+from pathlib import Path
 
 import numpy as np
+
+from fmpolicy.windowing import episode_window_indices
 
 
 def load_episodes(root: Path) -> list[dict]:
@@ -19,14 +21,23 @@ def load_episodes(root: Path) -> list[dict]:
         z = zarr.open(str(ep_dir / "replay.zarr"), mode="r")
         state = z["data/state"][:].squeeze(1).astype(np.float32)
         action = z["data/action_rotvec"][:].astype(np.float32)
-        assert state.shape[0] == action.shape[0], ep_dir.name
-        assert state.shape[1] == 38 and action.shape[1] == 22, ep_dir.name
+        if state.shape[0] != action.shape[0]:
+            raise ValueError(f"{ep_dir.name}: state/action lengths differ")
+        if state.shape[1:] != (38,) or action.shape[1:] != (22,):
+            raise ValueError(
+                f"{ep_dir.name}: expected state/action dims 38/22, got "
+                f"{state.shape[1:]}/{action.shape[1:]}"
+            )
         episodes.append({"state": state, "action": action})
     return episodes
 
 
 def split_episodes(episodes: list, val_frac: float = 0.1, seed: int = 0) -> tuple[list, list]:
     """Disjoint train/val split by episode, seeded."""
+    if len(episodes) < 2:
+        raise ValueError(f"need at least two episodes for a train/val split, got {len(episodes)}")
+    if not 0.0 < val_frac < 1.0:
+        raise ValueError(f"val_frac must be in (0, 1), got {val_frac}")
     rng = np.random.default_rng(seed)
     perm = rng.permutation(len(episodes))
     n_val = max(1, int(len(episodes) * val_frac))
@@ -41,6 +52,10 @@ def compute_stats(episodes: list) -> dict:
     Returns {"state": {"min": [38] f32, "max": [38] f32},
              "action": {"min": [22] f32, "max": [22] f32}}
     """
+    if not episodes:
+        raise ValueError("cannot compute normalization statistics from no episodes")
+    if any(len(e["state"]) == 0 or len(e["action"]) == 0 for e in episodes):
+        raise ValueError("normalization episodes must be non-empty")
     # 1. concat all states -> [sum_T, 38]; all actions -> [sum_T, 22]
     # 2. min/max with axis=0
     states = np.concatenate([e["state"] for e in episodes])
@@ -74,8 +89,19 @@ def normalize(x: np.ndarray, entry: dict) -> np.ndarray:
     """
     # 1. rng = max - min; safe = np.where(rng < 1e-8, 1.0, rng)
     # 2. scale to [-1, 1]; then zero out degenerate dims (np.where again)
-    rng = entry['max'] - entry['min']
-    mid = (entry['max'] + entry['min']) / 2
+    x = np.asarray(x)
+    minimum = np.asarray(entry["min"])
+    maximum = np.asarray(entry["max"])
+    if minimum.ndim != 1 or maximum.shape != minimum.shape:
+        raise ValueError("normalization min/max must be same-shaped rank-1 arrays")
+    if x.ndim == 0 or x.shape[-1] != minimum.shape[0]:
+        raise ValueError(f"input trailing dimension {x.shape} does not match stats {minimum.shape}")
+    if not np.isfinite(x).all() or not np.isfinite(minimum).all() or not np.isfinite(maximum).all():
+        raise ValueError("normalization input and statistics must be finite")
+    if np.any(maximum < minimum):
+        raise ValueError("normalization maximum cannot be smaller than minimum")
+    rng = maximum - minimum
+    mid = (maximum + minimum) / 2
     safe = np.where(rng < 1e-8, 1.0, rng)
     x_norm = 2*(x-mid)/safe
     x_norm = np.where(rng < 1e-8, 0, x_norm)
@@ -84,9 +110,20 @@ def normalize(x: np.ndarray, entry: dict) -> np.ndarray:
 
 def unnormalize(x: np.ndarray, entry: dict) -> np.ndarray:
     """Exact inverse of normalize (degenerate dims -> their min value)."""
-    rng = entry['max'] - entry['min']
-    mid = (entry['max'] + entry['min']) / 2
-    x_unnorm = np.where(rng > 1e-8, x * rng / 2 + mid, entry['min'])
+    x = np.asarray(x)
+    minimum = np.asarray(entry["min"])
+    maximum = np.asarray(entry["max"])
+    if minimum.ndim != 1 or maximum.shape != minimum.shape:
+        raise ValueError("normalization min/max must be same-shaped rank-1 arrays")
+    if x.ndim == 0 or x.shape[-1] != minimum.shape[0]:
+        raise ValueError(f"input trailing dimension {x.shape} does not match stats {minimum.shape}")
+    if not np.isfinite(x).all() or not np.isfinite(minimum).all() or not np.isfinite(maximum).all():
+        raise ValueError("unnormalization input and statistics must be finite")
+    if np.any(maximum < minimum):
+        raise ValueError("unnormalization maximum cannot be smaller than minimum")
+    rng = maximum - minimum
+    mid = (maximum + minimum) / 2
+    x_unnorm = np.where(rng > 1e-8, x * rng / 2 + mid, minimum)
     return x_unnorm
 
 
@@ -105,16 +142,23 @@ def build_arrays(episodes: list, stats: dict, horizon: int = 4) -> tuple[np.ndar
     #   - index matrix from arange broadcasting, clamp to T-1
     #   - gather -> [T, horizon, 22]
     # concat across episodes at the end
+    if horizon <= 0:
+        raise ValueError(f"horizon must be positive, got {horizon}")
+    if not episodes:
+        raise ValueError("cannot build arrays from no episodes")
     obs = []
     chunks = []
     for episode in episodes:
+        if len(episode["state"]) == 0:
+            raise ValueError("episodes must contain at least one frame")
+        if len(episode["state"]) != len(episode["action"]):
+            raise ValueError("episode state/action lengths differ")
         states = normalize(episode["state"], stats["state"])
         actions = normalize(episode["action"], stats["action"])
-        
+
         ep_len = states.shape[0]
-        idxs = np.arange(horizon)[:,None] + np.arange(ep_len)[None,:]
-        idxs = np.where(idxs > ep_len-1, ep_len-1, idxs)
-        chunk = np.transpose(actions[idxs],(1,0,2))
+        _, chunk_idx = episode_window_indices(ep_len, horizon)
+        chunk = actions[chunk_idx]
 
         obs.append(states)
         chunks.append(chunk)

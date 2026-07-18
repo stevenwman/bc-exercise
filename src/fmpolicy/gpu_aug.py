@@ -22,7 +22,8 @@ differed from cv2. This version replicates cv2's exact conventions and two-pass 
 
 Loader ships RAW uint8; call maniflow_aug_gpu(imgs, key) inside the jitted train step. Eval uses the
 raw frame (matches cv2 path: train-only aug)."""
-import jax, jax.numpy as jnp
+import jax
+import jax.numpy as jnp
 
 
 def _apply(fg, dy, dx, ang, fb, fc, fs, ratio=0.95):

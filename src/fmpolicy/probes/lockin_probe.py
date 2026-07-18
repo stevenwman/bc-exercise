@@ -10,6 +10,7 @@ along its own failing trajectories the episode becomes unrecoverable.
 import argparse
 import json
 import os
+import random
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -19,38 +20,32 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import serialization
 
-from fmpolicy.data import load_stats, normalize, unnormalize
+from fmpolicy.contracts import positive_int, resolve_exec_steps, unit_fraction
 from fmpolicy.policy import euler_sample
-from fmpolicy.vision import VisionVelocityNet
-from fmpolicy.eval_sim import resize96, center_crop, rotvec_to_env_action, rotvec_to_env_action_dual
+from fmpolicy.runtime.actions import action_adapter, decode_action_chunk
+from fmpolicy.runtime.checkpoint import load_policy_bundle
+from fmpolicy.runtime.preprocessing import VisionObservationProcessor
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("ckpt", type=Path)
-    p.add_argument("--fracs", type=float, nargs="+", default=[0.25, 0.5, 0.75])
-    p.add_argument("--exec-steps", type=int, default=8)
-    p.add_argument("--n-steps", type=int, default=30)
-    p.add_argument("--max-steps", type=int, default=1500)
+    p.add_argument("--fracs", type=unit_fraction, nargs="+", default=[0.25, 0.5, 0.75])
+    p.add_argument("--exec-steps", type=positive_int, default=8)
+    p.add_argument("--n-steps", type=positive_int, default=30)
+    p.add_argument("--max-steps", type=positive_int, default=1500)
     args = p.parse_args()
 
-    cfg = json.loads((args.ckpt / "config.json").read_text())
-    stats = load_stats(args.ckpt / "stats.json")
-    H, A, P_, n_obs = cfg["horizon"], cfg["action_dim"], cfg["proprio_dim"], cfg["n_obs"]
-    crop = cfg.get("crop", 0)
-    res = cfg.get("res", 96)
-    S = crop if crop else res
-    cam_keys = [c.split(".")[-1] for c in cfg["cameras"]]
-    to_env = rotvec_to_env_action if A == 22 else rotvec_to_env_action_dual
-
-    model = VisionVelocityNet(unet_dims=tuple(cfg.get("unet_dims", (256, 512, 1024))))
-    dummy = {"imgs": jnp.zeros((1, n_obs, len(cam_keys), S, S, 3), dtype=jnp.uint8),
-             "proprio": jnp.zeros((1, n_obs, P_))}
-    params = serialization.from_bytes(
-        model.init(jax.random.PRNGKey(0), jnp.zeros((1, H, A)), jnp.zeros(1), dummy),
-        (args.ckpt / "params.msgpack").read_bytes())
+    bundle = load_policy_bundle(args.ckpt)
+    if bundle.model_type != "vision_unet":
+        raise ValueError("lock-in probe requires a vision checkpoint")
+    cfg, stats = bundle.config, bundle.stats
+    H, A, n_obs = cfg["horizon"], cfg["action_dim"], cfg["n_obs"]
+    exec_steps = resolve_exec_steps(args.exec_steps, H)
+    to_env = action_adapter(A)
+    processor = VisionObservationProcessor.from_config(cfg, stats["state"])
+    model, params = bundle.model, bundle.params
 
     @jax.jit
     def sample_chunk(params, key, obs):
@@ -60,12 +55,7 @@ def main() -> None:
     sys.path = [q for q in sys.path if q not in ("", str(Path.cwd()))]
     from dexjoco.tasks import CONFIG_MAPPING
 
-    def make_frame(obs):
-        f = np.stack([resize96(np.asarray(obs[k]), res) for k in cam_keys])
-        if crop:
-            f = np.stack([center_crop(x, crop) for x in f])
-        pr = np.asarray(obs["state"], dtype=np.float32).squeeze()[:P_]
-        return f, normalize(pr, stats["state"]).astype(np.float32)
+    make_frame = processor
 
     recs = sorted(args.ckpt.glob("probe_seed*.npz"))
     env = None
@@ -85,7 +75,7 @@ def main() -> None:
         for frac in args.fracs:
             t_hand = int(T * frac)
             np.random.seed(seed)
-            import random as pyr; pyr.seed(seed)
+            random.seed(seed)
             obs, _ = env.reset()
             dead = False
             for t in range(t_hand):                     # replay own actions (bit-exact)
@@ -105,8 +95,8 @@ def main() -> None:
                 pobs = {"imgs": jnp.asarray(np.stack([f for f, _ in buf])[None]),
                         "proprio": jnp.asarray(np.stack([pr for _, pr in buf])[None])}
                 chunk = np.asarray(sample_chunk(params, k, pobs))[0]
-                chunk = unnormalize(np.clip(chunk, -1, 1), stats["action"])
-                for j in range(min(args.exec_steps, H)):
+                chunk = decode_action_chunk(chunk, stats["action"])
+                for j in range(exec_steps):
                     obs, _, term, trunc, info = env.step(to_env(chunk[j]))
                     buf.append(make_frame(obs))
                     steps += 1

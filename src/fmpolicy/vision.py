@@ -23,12 +23,12 @@ Tier-1 facts (the ones that matter for tuning/debugging; the rest is bookkeeping
      actions). One owner each, never two.
 """
 
+import flax.linen as nn
 import jax
 import jax.numpy as jnp
-import flax.linen as nn
 
+from fmpolicy.contracts import validate_vision_shape
 from fmpolicy.policy import timestep_embedding
-
 
 # ======================================================================
 # ResNet18 encoder (scratch init, GroupNorm instead of BatchNorm)
@@ -142,7 +142,7 @@ class ConditionalUNet1D(nn.Module):
 
     @nn.compact
     def __call__(self, x: jnp.ndarray, cond: jnp.ndarray) -> jnp.ndarray:
-        d0, d1, d2 = self.dims
+        d0, d1, d2 = validate_vision_shape(x.shape[1], self.dims)
         h = FiLMResBlock1D(c_out=d0)(x, cond)                        # [B, 16, d0]
         skip0 = h
         h = nn.Conv(d0, (3,), strides=(2,))(h)                       # [B,  8, d0]

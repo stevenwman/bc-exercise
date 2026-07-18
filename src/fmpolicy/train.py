@@ -15,7 +15,7 @@ Closed-loop evaluation lives in eval_sim.py (runs under the dexjoco conda env):
 import argparse
 import json
 import os
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")  # allow concurrent runs
@@ -26,12 +26,17 @@ import numpy as np
 import optax
 from flax import serialization
 
+from fmpolicy import policy as P
+from fmpolicy.contracts import CHECKPOINT_SCHEMA_VERSION, action_layout, positive_int
 from fmpolicy.data import (
-    build_arrays, compute_stats, load_episodes, save_stats, split_episodes, unnormalize,
+    build_arrays,
+    compute_stats,
+    load_episodes,
+    save_stats,
+    split_episodes,
+    unnormalize,
 )
 from fmpolicy.policy import RegressionMLP, VelocityMLP
-from fmpolicy import policy as P
-
 
 # ======================================================================
 # Configuration — every knob that matters, and what it does mechanistically.
@@ -82,6 +87,7 @@ class Config:
     eval_every: int = 1_000
     eval_batch: int = 512
     log_every: int = 100
+    n_ckpts: int = 5
 
 
 # ======================================================================
@@ -91,10 +97,13 @@ class Config:
 
 def check_normalization(name: str, x: np.ndarray) -> None:
     """Hard guarantees the model input space relies on. [CORRECTNESS-CRITICAL]"""
-    assert not np.isnan(x).any(), f"{name}: NaN after normalization"
-    assert x.min() >= -1.001 and x.max() <= 1.001, (
-        f"{name}: outside [-1,1] -> stats mismatch (min {x.min():.3f}, max {x.max():.3f})"
-    )
+    if not np.isfinite(x).all():
+        raise ValueError(f"{name}: NaN or infinity after normalization")
+    if x.min() < -1.001 or x.max() > 1.001:
+        raise ValueError(
+            f"{name}: outside [-1,1] -> stats mismatch "
+            f"(min {x.min():.3f}, max {x.max():.3f})"
+        )
     print(f"  {name}: shape {x.shape}, per-dim |mean| max "
           f"{np.abs(x.mean(0)).max():.3f}, std mean {x.std(0).mean():.3f}")
 
@@ -124,14 +133,17 @@ def main() -> None:
     p.add_argument("--overfit", action="store_true", help="train on episode 0 only")
     p.add_argument("--overfit-batch", action="store_true",
                    help="memorize ONE fixed batch — fastest correctness check")
-    p.add_argument("--steps", type=int, default=None)
-    p.add_argument("--horizon", type=int, default=None,
+    p.add_argument("--steps", type=positive_int, default=None)
+    p.add_argument("--horizon", type=positive_int, default=None,
                    help="action chunk length H (changes the learned distribution: retrain)")
     p.add_argument("--obs-noise", type=float, default=None,
                    help="train-time gaussian std on normalized obs (robustness to drift)")
-    p.add_argument("--hidden", type=int, default=None)
-    p.add_argument("--blocks", type=int, default=None)
+    p.add_argument("--hidden", type=positive_int, default=None)
+    p.add_argument("--blocks", type=positive_int, default=None)
+    p.add_argument("--n-ckpts", type=positive_int, default=None)
     p.add_argument("--out", type=Path, default=None)
+    p.add_argument("--overwrite", action="store_true",
+                   help="allow replacing files in an explicitly selected output directory")
     args = p.parse_args()
 
     cfg = Config()
@@ -145,7 +157,17 @@ def main() -> None:
         cfg.hidden = args.hidden
     if args.blocks is not None:
         cfg.n_blocks = args.blocks
-    out = args.out or Path(f"checkpoints/{args.policy}_run0")
+    if args.n_ckpts is not None:
+        cfg.n_ckpts = args.n_ckpts
+    if args.out is None:
+        from datetime import datetime
+
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        out = Path(f"checkpoints/{stamp}_{args.policy}")
+    else:
+        out = args.out
+    if out.exists() and not args.overwrite:
+        raise FileExistsError(f"output already exists: {out} (pass --overwrite to replace files)")
 
     # ------------------------------------------------------------ data
     episodes = load_episodes(args.root)
@@ -161,7 +183,14 @@ def main() -> None:
     print("normalization check (train arrays):")
     check_normalization("obs", obs_np)
     check_normalization("chunks", chunks_np)
-    assert obs_np.shape[1] == cfg.state_dim and chunks_np.shape[1:] == (cfg.horizon, cfg.action_dim)
+    if obs_np.shape[1] != cfg.state_dim or chunks_np.shape[1:] != (
+        cfg.horizon,
+        cfg.action_dim,
+    ):
+        raise ValueError(
+            f"training arrays have shapes {obs_np.shape}/{chunks_np.shape}; expected "
+            f"state dim {cfg.state_dim} and chunks ({cfg.horizon}, {cfg.action_dim})"
+        )
 
     obs, chunks = jnp.asarray(obs_np), jnp.asarray(chunks_np)
     print(f"train {obs.shape[0]} samples / val {val_obs.shape[0]} samples")
@@ -251,7 +280,18 @@ def main() -> None:
         return f"sampler MSE (unnorm, EMA) {mse:.6f} | {report}", vals
 
     # ------------------------------------------------------------ loop
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=args.overwrite)
+    run_cfg = {
+        **asdict(cfg),
+        "schema_version": CHECKPOINT_SCHEMA_VERSION,
+        "policy": args.policy,
+        "model": "state",
+        "action_layout": action_layout(cfg.action_dim),
+        "overfit": args.overfit,
+        "overfit_batch": args.overfit_batch,
+    }
+    save_stats(stats, out / "stats.json")
+    (out / "config.json").write_text(json.dumps(run_cfg, indent=2))
     log_path = out / "train_log.csv"
     log_path.write_text("step,fm_loss,grad_norm,sampler_mse,sampled_std,clamp_frac\n")
 
@@ -263,7 +303,8 @@ def main() -> None:
             params, ema, opt_state, k_step, obs[idx], chunks[idx])
 
         if step % cfg.log_every == 0:
-            assert np.isfinite(float(loss)), f"loss NaN/inf at step {step}"
+            if not np.isfinite(float(loss)):
+                raise FloatingPointError(f"loss NaN/inf at step {step}")
             print(f"step {step:6d}  loss {float(loss):.5f}  grad_norm {float(gnorm):.3f}")
             with log_path.open("a") as f:
                 f.write(f"{step},{float(loss):.6f},{float(gnorm):.4f},,,\n")
@@ -284,12 +325,20 @@ def main() -> None:
                 print(f"step {step:6d}  loss@t " +
                       "  ".join(f"t={tv}: {v:.4f}" for tv, v in per_t.items()))
 
+            (out / "params.msgpack").write_bytes(serialization.to_bytes(ema))
+            (out / "params_raw.msgpack").write_bytes(serialization.to_bytes(params))
+
+        snap_every = max(1, cfg.steps // cfg.n_ckpts)
+        if step % snap_every == 0:
+            (out / f"params_{step:06d}.msgpack").write_bytes(serialization.to_bytes(ema))
+            (out / f"params_raw_{step:06d}.msgpack").write_bytes(
+                serialization.to_bytes(params)
+            )
+
     # ------------------------------------------------------------ save
-    out.mkdir(parents=True, exist_ok=True)
     (out / "params.msgpack").write_bytes(serialization.to_bytes(ema))
+    (out / "params_raw.msgpack").write_bytes(serialization.to_bytes(params))
     save_stats(stats, out / "stats.json")
-    run_cfg = {**asdict(cfg), "policy": args.policy,
-               "overfit": args.overfit, "overfit_batch": args.overfit_batch}
     (out / "config.json").write_text(json.dumps(run_cfg, indent=2))
     print(f"saved to {out}/")
 

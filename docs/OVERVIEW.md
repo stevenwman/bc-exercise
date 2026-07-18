@@ -8,7 +8,7 @@ named functions).
 DexJoCo manipulation tasks, built as a learning ladder:
 
 - **v1 — state-only MLP policy** (privileged 38-d state, no vision) → 70% SR on water_plant
-- **v2 — vision policy** (ResNet18 ×2 cams + FiLM-conditioned 1-D UNet) → ~100% on water_plant
+- **v2 — vision policy** (ResNet18 ×2 cams + FiLM-conditioned 1-D UNet) → 84% on water_plant
 - **v3 (planned)** — DiT-style transformer head with adaLN-Zero, same FM core
 
 The FM math (`src/fmpolicy/policy.py`) is shared unchanged across all versions —
@@ -92,9 +92,10 @@ v1 ceiling diagnosis: episode-constant object info = no in-flight grasp correcti
 
 ### v2 vision (ResNet18+FiLM-UNet, 100k steps, no crop, ckpt `checkpoints/20260712-153626_vis_fm`)
 
-50-episode headline pending; 10/10 at n_steps=50, exec 8. Exec/Euler sweep
-(15 paired episodes each, evaluated 2026-07-12 ~17:10-17:35, eval JSONs in the
-checkpoint dir):
+Matched 50-episode headline: **42/50 (84%)** at n_steps=50, exec 8 for both the
+archived checkpoint and a fresh `codex-audit` reproduction. The earlier 10/10
+cell and exec/Euler sweep below used smaller samples (15 paired episodes each,
+evaluated 2026-07-12 ~17:10-17:35; JSONs in the checkpoint directory):
 
 | exec steps (of 16 predicted) | Euler N | SR |
 |---|---|---|
@@ -110,7 +111,7 @@ Reading (n=15 ⇒ ±1-2 episodes is noise): plateau for exec ∈ {8,16}; degrada
 exec ≤ 4 — replanning too often *hurts* here (each replan re-rolls sampler noise;
 no inter-chunk blending is implemented, so short exec = more discontinuities).
 Euler N is inert above ~15, consistent with near-straight rectified paths.
-v1→v2 on the same task and FM core: 70% → ~100% — confirms the information-
+v1→v2 on the same task and FM core: 70% → 84% — confirms the information-
 constraint diagnosis, not an algorithm change.
 
 ### v2 fold_glasses — crop ablation (evaluated 2026-07-12 ~23:00-23:59; 15 paired eps/cell)
@@ -148,7 +149,10 @@ noise. Headline cell CONFIRMED at 50 episodes (2026-07-13): **39/50 = 78%**
 
 - **Paired seeds**: episode i uses seed `base_seed*10000 + i`; the seed pins env
   randomization (global `np.random`), python `random`, and policy noise (jax key).
-  Any two evals with the same base seed face identical episode layouts.
+  Any two evals with the same base seed face identical episode layouts. GPU
+  kernels and simulator numerics are not guaranteed bit-exact across processes,
+  so borderline outcomes can still flip; use larger samples or repeats for close
+  comparisons.
 - Every run writes a self-describing JSON (`eval_<env>_n<N>_exec<K>_seed<S>_<succ>of<n>.json`)
   with per-episode seed/success/steps + the params snapshot filename.
 - **Replay**: `--replay-seed <s>` reruns one episode exactly; `--gui` watches it
@@ -182,7 +186,7 @@ git clone https://github.com/brave-eai/dexjoco.git
 git -C dexjoco checkout 8d23b0fab23b17a58c4b55f3942e17013aaf8267   # commit used throughout this project
 git -C dexjoco apply ../patches/dexjoco-numpy2-compat.patch        # numpy-2 compat (28 int()/.item() sites, 11 env files)
 conda env create -f dexjoco/environment-dexjoco.yaml
-conda run -n dexjoco pip install "numpy>=2" "jax[cuda12]" flax     # see landmines below
+conda run -n dexjoco pip install "numpy>=2" "jax[cuda12]" flax av scipy  # runtime deps; see landmines below
 conda run -n dexjoco pip install -e <this repo> --no-deps
 ```
 

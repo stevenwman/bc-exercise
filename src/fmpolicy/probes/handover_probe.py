@@ -7,7 +7,7 @@ terminal-skill gap (fails even from 90%) vs compounding drift (fails only from
 early handover).
 
     python -m fmpolicy.probes.handover_probe <ckpt> \
-        --raw datasets/raw/dexjoco_raw_datasets/bimanual_assembly \
+        --raw datasets/probes/bimanual_assembly_handover.npz \
         --fracs 0.5 0.9 --n-demos 10 --exec-steps 8 --n-steps 30
 """
 import argparse
@@ -22,12 +22,12 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import serialization
 
-from fmpolicy.data import load_stats, normalize, unnormalize
+from fmpolicy.contracts import positive_int, resolve_exec_steps, unit_fraction
 from fmpolicy.policy import euler_sample
-from fmpolicy.vision import VisionVelocityNet
-from fmpolicy.eval_sim import resize96, center_crop, rotvec_to_env_action_dual
+from fmpolicy.runtime.actions import decode_action_chunk, dual_arm_to_env
+from fmpolicy.runtime.checkpoint import load_policy_bundle
+from fmpolicy.runtime.preprocessing import VisionObservationProcessor
 
 # raw assembly state layout (panda_bimanual_assembly_env.py obs space):
 # 0:14 tcp(r7+l7) | 14:46 hands(r16+l16) | 46:53 socket_ori | 53:60 peg_ori | 60 delta_h
@@ -59,30 +59,31 @@ def restore_initial(env, s0: np.ndarray) -> None:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("ckpt", type=Path)
-    p.add_argument("--raw", type=Path, required=True)
-    p.add_argument("--fracs", type=float, nargs="+", default=[0.5, 0.9])
-    p.add_argument("--n-demos", type=int, default=10)
-    p.add_argument("--exec-steps", type=int, default=8)
-    p.add_argument("--n-steps", type=int, default=30)
+    p.add_argument("--raw", type=Path, required=True,
+                   help="prepared handover .npz described in docs/experiments")
+    p.add_argument("--fracs", type=unit_fraction, nargs="+", default=[0.5, 0.9])
+    p.add_argument("--n-demos", type=positive_int, default=10)
+    p.add_argument("--exec-steps", type=positive_int, default=8)
+    p.add_argument("--n-steps", type=positive_int, default=30)
     p.add_argument("--zero-action", action="store_true",
                    help="control: after replay-to-X, hold current pose instead of running "
                         "the policy (measures controller-momentum trivial successes)")
     args = p.parse_args()
 
-    cfg = json.loads((args.ckpt / "config.json").read_text())
-    stats = load_stats(args.ckpt / "stats.json")
-    H, A, P_, n_obs = cfg["horizon"], cfg["action_dim"], cfg["proprio_dim"], cfg["n_obs"]
-    crop = cfg.get("crop", 0)
-    S = crop if crop else 96
-    cam_keys = [c.split(".")[-1] for c in cfg["cameras"]]
-    assert A == 44, "assembly probe expects dual-arm ckpt"
-
-    model = VisionVelocityNet(unet_dims=tuple(cfg.get("unet_dims", (256, 512, 1024))))
-    dummy = {"imgs": jnp.zeros((1, n_obs, len(cam_keys), S, S, 3), dtype=jnp.uint8),
-             "proprio": jnp.zeros((1, n_obs, P_))}
-    params = serialization.from_bytes(
-        model.init(jax.random.PRNGKey(0), jnp.zeros((1, H, A)), jnp.zeros(1), dummy),
-        (args.ckpt / "params.msgpack").read_bytes())
+    bundle = load_policy_bundle(args.ckpt)
+    if bundle.model_type != "vision_unet":
+        raise ValueError("handover probe requires a vision checkpoint")
+    cfg, stats = bundle.config, bundle.stats
+    H, A, n_obs = cfg["horizon"], cfg["action_dim"], cfg["n_obs"]
+    exec_steps = resolve_exec_steps(args.exec_steps, H)
+    if A != 44:
+        raise ValueError("assembly probe expects a dual-arm checkpoint")
+    if cfg["env_name"] != "bimanual_assembly":
+        raise ValueError(
+            f"assembly probe cannot run checkpoint environment {cfg['env_name']!r}"
+        )
+    processor = VisionObservationProcessor.from_config(cfg, stats["state"])
+    model, params = bundle.model, bundle.params
 
     @jax.jit
     def sample_chunk(params, key, obs):
@@ -95,12 +96,7 @@ def main() -> None:
         policy_mode=True, render_mode="rgb_array", randomize=False, seed=0)
     env.unwrapped.hz = 10**9
 
-    def make_frame(obs):
-        f = np.stack([resize96(np.asarray(obs[k])) for k in cam_keys])
-        if crop:
-            f = np.stack([center_crop(x, crop) for x in f])
-        pr = np.asarray(obs["state"], dtype=np.float32).squeeze()[:P_]
-        return f, normalize(pr, stats["state"]).astype(np.float32)
+    make_frame = processor
 
     demos = np.load(args.raw, allow_pickle=True)   # prepared npz (see docs/experiments)
     n_avail = int(demos["n"])
@@ -120,14 +116,24 @@ def main() -> None:
             hold = np.concatenate([s0[0:3], s0[3:7], s0[7:10], s0[10:14], s0[14:30], s0[30:46]])
             obs, _, term, trunc, info = env.step(hold)
             # replay demo actions to handover (deterministic given actions)
+            replay_steps = 0
+            replay_done = bool(term or trunc)
             for t in range(t_hand):
-                obs, _, term, trunc, info = env.step(rotvec_to_env_action_dual(acts[t]))
-                if term:
+                if replay_done:
                     break
-            if term:   # demo replay itself finished the task before handover
+                obs, _, term, trunc, info = env.step(dual_arm_to_env(acts[t]))
+                replay_steps = t + 1
+                replay_done = bool(term or trunc)
+            if replay_done:
+                replay_success = bool(info.get("succeed", False))
                 results.append({"demo": name, "frac": frac, "handover_dev": 0.0,
-                                "success": True, "note": "replay_completed", "steps": t})
-                print(f"{name} f={frac}: replay completed task pre-handover")
+                                "success": replay_success,
+                                "note": "replay_terminated",
+                                "steps": replay_steps})
+                print(
+                    f"{name} f={frac}: replay terminated pre-handover "
+                    f"({'success' if replay_success else 'failure'})"
+                )
                 continue
             # replay-fidelity check: tcp positions vs recorded state at t_hand
             s_rec = states_rec[min(t_hand, T - 1)]
@@ -157,9 +163,9 @@ def main() -> None:
                 pobs = {"imgs": jnp.asarray(np.stack([f for f, _ in buf])[None]),
                         "proprio": jnp.asarray(np.stack([pr for _, pr in buf])[None])}
                 chunk = np.asarray(sample_chunk(params, k, pobs))[0]
-                chunk = unnormalize(np.clip(chunk, -1, 1), stats["action"])
-                for j in range(min(args.exec_steps, H)):
-                    obs, _, term, trunc, info = env.step(rotvec_to_env_action_dual(chunk[j]))
+                chunk = decode_action_chunk(chunk, stats["action"])
+                for j in range(exec_steps):
+                    obs, _, term, trunc, info = env.step(dual_arm_to_env(chunk[j]))
                     buf.append(make_frame(obs))
                     steps += 1
                     if term or trunc or steps >= 1500:

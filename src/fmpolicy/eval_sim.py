@@ -22,21 +22,26 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import serialization
-from scipy.spatial.transform import Rotation as R
 
-from fmpolicy.data import load_stats, normalize, unnormalize
-from fmpolicy.policy import RegressionMLP, VelocityMLP, euler_sample
+from fmpolicy.contracts import positive_int, resolve_exec_steps
+from fmpolicy.data import normalize
+from fmpolicy.policy import euler_sample
+from fmpolicy.runtime.actions import (
+    action_adapter,
+    decode_action_chunk,
+    dual_arm_to_env,
+    single_arm_to_env,
+)
+from fmpolicy.runtime.checkpoint import load_policy_bundle
+from fmpolicy.runtime.preprocessing import VisionObservationProcessor, resize_rgb
+from fmpolicy.runtime.rollout import execute_chunk
 
-ACTION_DIM = 22
 MAX_STEPS = 2000  # guard: env terminates itself at 1000
 
 
 def rotvec_to_env_action(action: np.ndarray) -> np.ndarray:
     """Single-arm: [xyz, rotvec, hand16](22) -> [xyz, quat(sf), hand16](23)."""
-    xyz, rotvec, hand = action[:3], action[3:6], action[6:22]
-    quat = R.from_rotvec(rotvec).as_quat(scalar_first=True)
-    return np.concatenate([xyz, quat, hand])
+    return single_arm_to_env(action)
 
 
 def rotvec_to_env_action_dual(action: np.ndarray) -> np.ndarray:
@@ -44,22 +49,19 @@ def rotvec_to_env_action_dual(action: np.ndarray) -> np.ndarray:
     -> [r_xyz, r_quat, l_xyz, l_quat, r_hand16, l_hand16](46).
     NOTE the layout change: hand blocks move to the END (mirrors upstream
     DexJoCoOpenPIEnv._process_action)."""
-    r_xyz, r_rv, r_hand = action[:3], action[3:6], action[6:22]
-    l_xyz, l_rv, l_hand = action[22:25], action[25:28], action[28:44]
-    r_quat = R.from_rotvec(r_rv).as_quat(scalar_first=True)
-    l_quat = R.from_rotvec(l_rv).as_quat(scalar_first=True)
-    return np.concatenate([r_xyz, r_quat, l_xyz, l_quat, r_hand, l_hand])
+    return dual_arm_to_env(action)
 
 
 def resize96(img: np.ndarray, res: int = 96) -> np.ndarray:
-    """[640, 640, 3] uint8 -> [res, res, 3] uint8 (PIL bilinear, matches cache)."""
-    from PIL import Image
-    return np.asarray(Image.fromarray(img).resize((res, res), Image.BILINEAR))
+    """Backward-compatible name for canonical PyAV/libswscale resizing."""
+    return resize_rgb(img, res)
 
 
 def center_crop(img: np.ndarray, size: int) -> np.ndarray:
-    o = (img.shape[0] - size) // 2
-    return img[o:o + size, o:o + size]
+    """Backward-compatible re-export for older probe imports."""
+    from fmpolicy.runtime.preprocessing import center_crop as canonical_center_crop
+
+    return canonical_center_crop(img, size)
 
 
 def main() -> None:
@@ -67,10 +69,10 @@ def main() -> None:
     p.add_argument("ckpt", type=Path)
     p.add_argument("--env-name", default=None,
                    help="default: env recorded in the checkpoint's config.json")
-    p.add_argument("--episodes", type=int, default=50)
+    p.add_argument("--episodes", type=positive_int, default=50)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--n-steps", type=int, default=10, help="Euler steps")
-    p.add_argument("--exec-steps", type=int, default=None,
+    p.add_argument("--n-steps", type=positive_int, default=10, help="Euler steps")
+    p.add_argument("--exec-steps", type=positive_int, default=None,
                    help="execute first K of the predicted H actions (default: all)")
     p.add_argument("--render", action="store_true",
                    help="force camera rendering on (vision ckpts force it anyway)")
@@ -83,48 +85,26 @@ def main() -> None:
                         "default: <ckpt>/params.msgpack")
     args = p.parse_args()
 
-    cfg = json.loads((args.ckpt / "config.json").read_text())
+    bundle = load_policy_bundle(args.ckpt, args.params)
+    cfg, stats = bundle.config, bundle.stats
     if args.env_name is None:
         args.env_name = cfg.get("env_name", "water_plant")
         print(f"env from checkpoint config: {args.env_name}")
-    model_type = cfg.get("model", "state")
-    horizon = cfg["horizon"]
-    act_dim = cfg.get("action_dim") or ACTION_DIM   # 22 single-arm, 44 bimanual
-    to_env_action = rotvec_to_env_action if act_dim == 22 else rotvec_to_env_action_dual
-    stats = load_stats(args.ckpt / "stats.json")
+    model_type = bundle.model_type
+    horizon = bundle.horizon
+    act_dim = bundle.action_dim
+    exec_steps = resolve_exec_steps(args.exec_steps, horizon)
+    to_env_action = action_adapter(act_dim)
 
     # ---------------------------------------------------------------- model
     if model_type == "vision_unet":
-        from fmpolicy.vision import VisionVelocityNet
         n_obs = cfg["n_obs"]
-        crop = cfg.get("crop", 0)
-        res = cfg.get("res", 96)
-        img_size = crop if crop else res
-        model = VisionVelocityNet(unet_dims=tuple(cfg.get("unet_dims", (256, 512, 1024))))
-        cam_keys = [c.split(".")[-1] for c in cfg.get(
-            "cameras", ["observation.images.front", "observation.images.wrist"])]
-        dummy_obs = {"imgs": jnp.zeros((1, n_obs, len(cam_keys), img_size, img_size, 3),
-                                       dtype=jnp.uint8),
-                     "proprio": jnp.zeros((1, n_obs, cfg["proprio_dim"]))}
-        template = model.init(jax.random.PRNGKey(0),
-                              jnp.zeros((1, horizon, act_dim)), jnp.zeros(1), dummy_obs)
+        processor = VisionObservationProcessor.from_config(cfg, stats["state"])
         need_cameras = True
     else:
-        policy = cfg["policy"]
-        hidden, n_blocks = cfg.get("hidden", 512), cfg.get("n_blocks", 3)
-        state_dim = cfg.get("state_dim", 38)
-        if policy == "fm":
-            model = VelocityMLP(hidden=hidden, n_blocks=n_blocks)
-            dummy = (jnp.zeros((1, horizon, act_dim)), jnp.zeros(1), jnp.zeros((1, state_dim)))
-        else:
-            model = RegressionMLP(horizon=horizon, action_dim=act_dim,
-                                  hidden=hidden, n_blocks=n_blocks)
-            dummy = (jnp.zeros((1, state_dim)),)
-        template = model.init(jax.random.PRNGKey(0), *dummy)
         need_cameras = args.render
 
-    params_path = args.params or (args.ckpt / "params.msgpack")
-    params = serialization.from_bytes(template, params_path.read_bytes())
+    model, params, params_path = bundle.model, bundle.params, bundle.params_path
 
     @jax.jit
     def sample_chunk(params, key, cond):
@@ -154,24 +134,18 @@ def main() -> None:
 
     # ---------------------------------------------------------------- obs -> plan
     if model_type == "vision_unet":
-        def make_frame(obs) -> tuple[np.ndarray, np.ndarray]:
-            """env obs -> ([2cams, S, S, 3] u8, [23] f32 normalized proprio)."""
-            frame = np.stack([resize96(np.asarray(obs[k]), res) for k in cam_keys])
-            if crop:
-                frame = np.stack([center_crop(f, crop) for f in frame])
-            proprio = np.asarray(obs["state"], dtype=np.float32).squeeze()[:cfg["proprio_dim"]]
-            return frame, normalize(proprio, stats["state"]).astype(np.float32)
+        make_frame = processor
 
         def plan(key, buf) -> np.ndarray:
             imgs = jnp.asarray(np.stack([f for f, _ in buf])[None])      # [1, n_obs, 2, S, S, 3]
             proprio = jnp.asarray(np.stack([p for _, p in buf])[None])   # [1, n_obs, 23]
             chunk = np.asarray(sample_chunk(params, key, {"imgs": imgs, "proprio": proprio}))[0]
-            return unnormalize(np.clip(chunk, -1, 1), stats["action"])
+            return decode_action_chunk(chunk, stats["action"])
     else:
         def plan_state(key, state_vec) -> np.ndarray:
             cond = jnp.asarray(normalize(state_vec, stats["state"])[None])
             chunk = np.asarray(sample_chunk(params, key, cond))[0]
-            return unnormalize(np.clip(chunk, -1, 1), stats["action"])
+            return decode_action_chunk(chunk, stats["action"])
 
     # ---------------------------------------------------------------- episodes
     if args.replay_seed is not None:
@@ -193,6 +167,11 @@ def main() -> None:
             f0 = make_frame(obs)
             buf = deque([f0] * n_obs, maxlen=n_obs)   # seed history with first frame
 
+            def update_history(new_obs, _env_action, _info, history=buf, preprocess=make_frame):
+                history.append(preprocess(new_obs))
+        else:
+            update_history = None
+
         while steps < MAX_STEPS:
             key, k_plan = jax.random.split(key)
             if model_type == "vision_unet":
@@ -201,17 +180,18 @@ def main() -> None:
                 state = np.asarray(obs["state"], dtype=np.float32).squeeze()
                 chunk = plan_state(k_plan, state)
 
-            done = False
-            for act in chunk[:args.exec_steps]:
-                obs, _, terminated, truncated, info = env.step(to_env_action(act))
-                steps += 1
-                if model_type == "vision_unet":
-                    buf.append(make_frame(obs))       # history updates EVERY step
-                if terminated or truncated or steps >= MAX_STEPS:
-                    success = bool(info.get("succeed", False))
-                    done = True
-                    break
-            if done:
+            execution = execute_chunk(
+                env,
+                chunk,
+                exec_steps,
+                to_env_action,
+                max_steps=MAX_STEPS - steps,
+                on_step=update_history,  # vision history updates after EVERY env step
+            )
+            obs = execution.observation
+            steps += execution.executed
+            if execution.done:
+                success = execution.success
                 break
 
         num_success += success
@@ -228,10 +208,10 @@ def main() -> None:
         from datetime import datetime
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         report = {"env": args.env_name, "model": model_type, "base_seed": args.seed,
-                  "n_euler_steps": args.n_steps, "exec_steps": args.exec_steps,
+                  "n_euler_steps": args.n_steps, "exec_steps": exec_steps,
                   "params_file": params_path.name, "datetime": stamp,
                   "success_rate": rate, "episodes": results}
-        exec_tag = args.exec_steps if args.exec_steps is not None else "all"
+        exec_tag = exec_steps
         # snapshot tag + timestamp: no two evals can ever share a filename
         ptag = "final" if params_path.name == "params.msgpack" else \
             params_path.stem.replace("params_", "s")

@@ -10,39 +10,52 @@ from pathlib import Path
 import numpy as np
 import zarr
 
+from fmpolicy.contracts import camera_permutation, validate_episode_ends
+
 
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("dst", type=Path)
     p.add_argument("srcs", type=Path, nargs="+")
+    p.add_argument("--overwrite", action="store_true",
+                   help="replace an existing destination cache")
     args = p.parse_args()
+
+    if args.dst.exists() and not args.overwrite:
+        raise FileExistsError(
+            f"destination already exists: {args.dst} (pass --overwrite to replace it)"
+        )
 
     zs = [zarr.open(str(s), mode="r") for s in args.srcs]
     ref = zs[0]
+    target_cameras = list(ref.attrs["cameras"])
+    permutations = [camera_permutation(list(z.attrs["cameras"]), target_cameras) for z in zs]
     for z in zs[1:]:
-        if list(z.attrs["cameras"]) != list(ref.attrs["cameras"]):
-            print(f"WARN: camera names differ (positional merge): "
-                  f"{list(z.attrs['cameras'])} vs {list(ref.attrs['cameras'])}")
-        assert len(z.attrs["cameras"]) == len(ref.attrs["cameras"]), "camera count mismatch"
-        assert z.attrs.get("res", 96) == ref.attrs.get("res", 96), "res mismatch"
-        assert z["state"].shape[1] == ref["state"].shape[1], "state dim mismatch"
-        assert z["action"].shape[1] == ref["action"].shape[1], "action dim mismatch"
+        if z.attrs.get("res", 96) != ref.attrs.get("res", 96):
+            raise ValueError("cache resolution mismatch")
+        if z["state"].shape[1] != ref["state"].shape[1]:
+            raise ValueError("cache state dimension mismatch")
+        if z["action"].shape[1] != ref["action"].shape[1]:
+            raise ValueError("cache action dimension mismatch")
 
-    imgs = np.concatenate([z["imgs"][:] for z in zs])
+    imgs = np.concatenate(
+        [z["imgs"][:][:, permutation] for z, permutation in zip(zs, permutations)]
+    )
     state = np.concatenate([z["state"][:] for z in zs])
     action = np.concatenate([z["action"][:] for z in zs])
     ends_list, off = [], 0
     for z in zs:
-        e = z["episode_ends"][:]
+        e = validate_episode_ends(z["episode_ends"][:], len(z["imgs"]))
         ends_list.append(e + off)
         off += int(e[-1])
     ends = np.concatenate(ends_list)
-    assert int(ends[-1]) == len(imgs)
+    if int(ends[-1]) != len(imgs):
+        raise RuntimeError("merged episode ends do not match the merged frame count")
 
-    args.dst.mkdir(parents=True, exist_ok=True)
+    args.dst.parent.mkdir(parents=True, exist_ok=True)
     out = zarr.open(str(args.dst), mode="w")
     out.attrs["task"] = ref.attrs["task"]
-    out.attrs["cameras"] = list(ref.attrs["cameras"])
+    out.attrs["cameras"] = target_cameras
     out.attrs["res"] = int(ref.attrs.get("res", 96))
     out.attrs["sources"] = [str(s) for s in args.srcs]
     for name, data in [("imgs", imgs), ("state", state), ("action", action),

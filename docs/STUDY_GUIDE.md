@@ -6,16 +6,31 @@ section below ends with a *debug benchmark*: a described fault; you should be
 able to say where you'd look and why. Line links are approximate anchors
 (code drifts); trust function names over numbers.
 
-**Order matters** — each file only depends on ones above it:
+**Order matters.** Start with contracts and pure indexing, then follow one batch
+through the algorithm, model, training loop, and shared runtime:
 
 ```
-policy.py  →  data.py  →  vision.py  →  train_vision.py  →  eval_sim.py  →  probes/
-(math)        (arrays)     (network)      (loop)              (rollout)       (instruments)
+contracts.py → policy.py → windowing.py/data.py → vision.py → train_vision.py
+ (invariants)    (math)       (arrays)       (network)      (loop)
+                                                               ↓
+                   probes/ ← runtime/ ← eval_sim.py ← checkpoint bundle
+                (instruments)  (shared)    (adapter)
 ```
 
 Per file: read → answer the Feynman questions OUT LOUD or in notes (if you
 can't, that's the gap — go back) → do the trace → attempt the debug benchmark.
 Verify commands at the end of each section let you check yourself empirically.
+
+Before section 1, read `contracts.py` and `windowing.py`, then run:
+
+```bash
+JAX_PLATFORMS=cpu uv run pytest -q tests/test_contracts.py tests/test_windowing.py
+```
+
+The important structural rule is that evaluation and probes now share
+checkpoint reconstruction, preprocessing, action conversion, and chunk
+execution through `runtime/`. A probe should change the experiment, not silently
+fork the deployment contract.
 
 ---
 

@@ -15,9 +15,11 @@ All action-space math happens in NORMALIZED space ([-1, 1] per dim).
 Normalization/unnormalization is the caller's job (data.py / eval_sim.py).
 """
 
+import flax.linen as nn
 import jax
 import jax.numpy as jnp
-import flax.linen as nn
+
+from fmpolicy.contracts import validate_euler_steps
 
 # ======================================================================
 # Flow-matching math (pure functions of arrays; no parameters of its own)
@@ -80,6 +82,9 @@ def euler_sample(apply_fn, params, key, cond, shape, n_steps=10):
     shape: output shape, e.g. (B, H, A)
     ->     [*shape] sample at t=1 (raw; caller clamps/unnormalizes)
     """
+    validate_euler_steps(n_steps)
+    if not shape or any(dim <= 0 for dim in shape):
+        raise ValueError(f"shape must contain positive dimensions, got {shape}")
     x = jax.random.normal(key, shape)                  # [B, ...] start at noise
     dt = 1.0 / n_steps
     for i in range(n_steps):
@@ -102,6 +107,8 @@ def timestep_embedding(t, dim=128, max_period=10_000.0):
     t-dependence becomes ~linear. [TUNABLE: dim; mechanism, not accuracy-
     critical at this scale.]
     """
+    if dim < 2 or dim % 2:
+        raise ValueError(f"embedding dim must be an even integer >= 2, got {dim}")
     half = dim // 2
     freqs = jnp.exp(-jnp.log(max_period) * jnp.arange(half) / half)  # [half]
     args = t[:, None] * freqs[None, :] * 1000.0        # [B, half]; t~[0,1] -> freq range

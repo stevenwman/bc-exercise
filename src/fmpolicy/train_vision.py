@@ -15,7 +15,7 @@ at eval, EMA 0.9999, crop neutral on water (flag available), Euler K=50 eval.
 import argparse
 import json
 import os
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
@@ -28,8 +28,17 @@ import zarr
 from flax import serialization
 
 from fmpolicy import policy as P
+from fmpolicy.contracts import (
+    CHECKPOINT_SCHEMA_VERSION,
+    action_layout,
+    nonnegative_int,
+    positive_int,
+    validate_episode_ends,
+    validate_vision_shape,
+)
 from fmpolicy.data import normalize, save_stats, unnormalize
 from fmpolicy.vision import VisionVelocityNet
+from fmpolicy.windowing import episode_window_indices
 
 
 @dataclass
@@ -82,16 +91,33 @@ class WindowDataset:
     """
 
     def __init__(self, cache: Path, cfg: Config, train: bool, shared=None):
-        z = zarr.open(str(cache), mode="r")
         # share the big image array between train/val instances: it can be
         # several GB and this machine has 30GB RAM — never load it twice
         if shared is not None:
             self.imgs, state, action, ends = shared
         else:
+            z = zarr.open(str(cache), mode="r")
             self.imgs = z["imgs"][:]                   # [N, n_cams, R, R, 3] u8, in RAM
             state = z["state"][:]
             action = z["action"][:]
             ends = z["episode_ends"][:]
+        n_frames = len(self.imgs)
+        if len(state) != n_frames or len(action) != n_frames:
+            raise ValueError(
+                f"cache array lengths disagree: imgs={n_frames}, state={len(state)}, "
+                f"action={len(action)}"
+            )
+        ends = validate_episode_ends(ends, n_frames)
+        if len(ends) < 2:
+            raise ValueError("vision training requires at least two episodes for train/val split")
+        if not 0.0 < cfg.val_frac < 1.0:
+            raise ValueError(f"val_frac must be in (0, 1), got {cfg.val_frac}")
+        if self.imgs.ndim != 5 or self.imgs.shape[-1] != 3 or self.imgs.dtype != np.uint8:
+            raise ValueError(f"imgs must be uint8 [N,C,R,R,3], got {self.imgs.shape} {self.imgs.dtype}")
+        if state.ndim != 2 or action.ndim != 2:
+            raise ValueError(f"state/action must be rank 2, got {state.shape} and {action.shape}")
+        if cfg.crop < 0 or cfg.crop > min(self.imgs.shape[-3:-1]):
+            raise ValueError(f"crop {cfg.crop} is incompatible with image shape {self.imgs.shape[-3:-1]}")
         self._shared = (self.imgs, state, action, ends)
         starts = np.concatenate([[0], ends[:-1]])
 
@@ -102,15 +128,13 @@ class WindowDataset:
         keep = set(perm[n_val:]) if train else set(perm[:n_val])
 
         self.state, self.action = state, action
-        self.frame_idx, self.obs_idx, self.chunk_idx = [], [], []
+        self.obs_idx, self.chunk_idx = [], []
         H, n_obs = cfg.horizon, cfg.n_obs
         for e, (s, t) in enumerate(zip(starts, ends)):
             if e not in keep:
                 continue
             T = t - s
-            base = np.arange(T)
-            obs_w = np.maximum(base[:, None] - np.arange(n_obs - 1, -1, -1)[None, :], 0)
-            chunk_w = np.minimum(base[:, None] + np.arange(H)[None, :], T - 1)
+            obs_w, chunk_w = episode_window_indices(T, H, n_obs)
             self.obs_idx.append(obs_w + s)
             self.chunk_idx.append(chunk_w + s)
         self.obs_idx = np.concatenate(self.obs_idx)     # [M, n_obs]
@@ -159,22 +183,22 @@ def make_datasets(cache: Path, cfg: Config):
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("cache", type=Path)
-    p.add_argument("--steps", type=int, default=None)
-    p.add_argument("--crop", type=int, default=None)
-    p.add_argument("--batch", type=int, default=None)
-    p.add_argument("--horizon", type=int, default=None)
-    p.add_argument("--n-obs", type=int, default=None, dest="n_obs")
+    p.add_argument("--steps", type=positive_int, default=None)
+    p.add_argument("--crop", type=nonnegative_int, default=None)
+    p.add_argument("--batch", type=positive_int, default=None)
+    p.add_argument("--horizon", type=positive_int, default=None)
+    p.add_argument("--n-obs", type=positive_int, default=None, dest="n_obs")
     p.add_argument("--unet-dims", type=str, default=None,
                    help="comma-separated channel ladder, e.g. 384,768,1536")
     p.add_argument("--rich-aug", action="store_true")
-    p.add_argument("--n-ckpts", type=int, default=None, dest="n_ckpts")
+    p.add_argument("--n-ckpts", type=positive_int, default=None, dest="n_ckpts")
     p.add_argument("--out", type=Path, default=Path("checkpoints/vis_fm"))
     p.add_argument("--wandb", action="store_true", help="log metrics to wandb (project flow-exercise)")
     args = p.parse_args()
 
     # timestamp prefix: every run gets a fresh dir, nothing ever overwritten
     from datetime import datetime
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     args.out = args.out.with_name(f"{stamp}_{args.out.name}")
     print(f"run dir: {args.out}")
 
@@ -187,7 +211,9 @@ def main() -> None:
         cfg.unet_dims = tuple(int(x) for x in args.unet_dims.split(","))
     if args.rich_aug:
         cfg.rich_aug = True
-        assert cfg.crop == 0, "rich_aug replaces crop; do not combine"
+        if cfg.crop:
+            raise ValueError("rich_aug replaces crop; do not combine")
+    cfg.unet_dims = validate_vision_shape(cfg.horizon, cfg.unet_dims)
 
     train, val, stats = make_datasets(args.cache, cfg)
     cfg.action_dim = cfg.action_dim or train.action.shape[1]
@@ -198,7 +224,9 @@ def main() -> None:
     # run_cfg is built AFTER dim inference — it becomes config.json, which eval
     # uses to rebuild the network. Zeros here would brick the checkpoint.
     cache_attrs = zarr.open(str(args.cache), mode="r").attrs
-    run_cfg = {**asdict(cfg), "policy": "fm", "model": "vision_unet",
+    run_cfg = {**asdict(cfg), "schema_version": CHECKPOINT_SCHEMA_VERSION,
+               "policy": "fm", "model": "vision_unet",
+               "action_layout": action_layout(cfg.action_dim),
                "res": int(cache_attrs.get("res", 96)),
                "env_name": cache_attrs.get("task", args.cache.name),
                "cameras": list(cache_attrs.get("cameras",
@@ -265,7 +293,7 @@ def main() -> None:
         clamp = float(np.mean(np.abs(pred_norm) > 1.0))
         return mse, float(pred_norm.std()), clamp
 
-    args.out.mkdir(parents=True, exist_ok=True)
+    args.out.mkdir(parents=True, exist_ok=False)
     # config + stats written UP FRONT so mid-run evals work off rolling checkpoints
     save_stats(stats, args.out / "stats.json")
     (args.out / "config.json").write_text(json.dumps(run_cfg, indent=2))
@@ -284,7 +312,8 @@ def main() -> None:
             params, ema, opt_state, k_step, obs, jnp.asarray(chunks_np))
 
         if step % cfg.log_every == 0:
-            assert np.isfinite(float(loss)), f"loss NaN/inf at step {step}"
+            if not np.isfinite(float(loss)):
+                raise FloatingPointError(f"loss NaN/inf at step {step}")
             print(f"step {step:6d}  loss {float(loss):.5f}  grad_norm {float(gnorm):.3f}",
                   flush=True)
             with log_path.open("a") as f:

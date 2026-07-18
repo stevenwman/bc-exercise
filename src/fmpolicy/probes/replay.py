@@ -11,6 +11,7 @@ Runs under the dexjoco env:
     python -m fmpolicy.probes.replay <npz> --mode actions      # headless verify
 """
 import argparse
+import random
 import sys
 import time
 from pathlib import Path
@@ -40,7 +41,7 @@ def main() -> None:
     raw = env.unwrapped
 
     np.random.seed(seed)
-    import random as pyr; pyr.seed(seed)
+    random.seed(seed)
     env.reset()
 
     if args.mode == "state":

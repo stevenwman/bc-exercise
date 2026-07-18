@@ -149,8 +149,8 @@ this + frames are time-aligned with actions at the control rate. Set
 
 ## 6. Known gaps / next steps
 
-- fold_glasses (fine-manip): cache built, crop ablation queued — the task where
-  augmentation should finally bind. Reference points: 13 (no crop) vs 43 (crop).
+- Keep the cache/runtime resize parity test green whenever preprocessing changes;
+  both paths now use the same PyAV/libswscale implementation.
 - No inter-chunk blending at eval (reference client blends overlap windows) —
   candidate fix if small-K jitter ever matters.
 - No resume-from-checkpoint in training (deliberate simplicity; snapshots exist).

@@ -26,6 +26,9 @@ import numpy as np
 import pyarrow.parquet as pq
 import zarr
 
+from fmpolicy.contracts import positive_int, validate_episode_ends
+from fmpolicy.runtime.preprocessing import resize_rgb
+
 RES = 96   # default; override with --res
 
 
@@ -74,8 +77,10 @@ def decode_camera(root: Path, eps, cam: str, n_frames: int, res: int = RES) -> n
                 # advance past windows we've completed
                 while wi < len(windows) and ts >= windows[wi][1] - 1e-6:
                     expected = windows[wi][3] - windows[wi][2]
-                    assert filled == expected, (
-                        f"{cam} {path.name} ep-window {wi}: {filled} != {expected}")
+                    if filled != expected:
+                        raise RuntimeError(
+                            f"{cam} {path.name} ep-window {wi}: {filled} != {expected}"
+                        )
                     wi += 1
                     filled = 0
                 if wi >= len(windows):
@@ -83,16 +88,19 @@ def decode_camera(root: Path, eps, cam: str, n_frames: int, res: int = RES) -> n
                 lo, hi, i0, i1 = windows[wi]
                 if ts < lo - 1e-6:
                     continue          # inter-episode gap frame (shouldn't exist, but safe)
-                img = frame.to_rgb().reformat(res, res, interpolation="BILINEAR").to_ndarray()
+                img = resize_rgb(frame.to_rgb().to_ndarray(), res)
                 out[i0 + filled] = img
                 filled += 1
             # final window closes at EOF
             if wi < len(windows):
                 expected = windows[wi][3] - windows[wi][2]
-                assert filled == expected, (
-                    f"{cam} {path.name} last window: {filled} != {expected}")
+                if filled != expected:
+                    raise RuntimeError(
+                        f"{cam} {path.name} last window: {filled} != {expected}"
+                    )
                 wi += 1
-        assert wi == len(windows), f"{cam} {path.name}: {wi}/{len(windows)} windows done"
+        if wi != len(windows):
+            raise RuntimeError(f"{cam} {path.name}: {wi}/{len(windows)} windows done")
         print(f"  {cam} {path.name}: {len(windows)} episodes decoded")
     return out
 
@@ -101,8 +109,15 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("src", type=Path, help="LeRobot dataset root (contains data/ meta/ videos/)")
     p.add_argument("dst", type=Path, help="output zarr directory")
-    p.add_argument("--res", type=int, default=RES)
+    p.add_argument("--res", type=positive_int, default=RES)
+    p.add_argument("--overwrite", action="store_true",
+                   help="replace an existing destination cache")
     args = p.parse_args()
+
+    if args.dst.exists() and not args.overwrite:
+        raise FileExistsError(
+            f"destination already exists: {args.dst} (pass --overwrite to replace it)"
+        )
 
     eps = load_meta(args.src)
     n_frames = int(eps["dataset_to_index"].max())
@@ -112,10 +127,15 @@ def main() -> None:
     data_files = sorted((args.src / "data").rglob("*.parquet"))
     tbl = pq.read_table(data_files[0]) if len(data_files) == 1 else \
         pq.concat_tables([pq.read_table(f) for f in data_files])
-    assert tbl.num_rows == n_frames, (tbl.num_rows, n_frames)
+    if tbl.num_rows != n_frames:
+        raise ValueError(f"table has {tbl.num_rows} rows but metadata reports {n_frames} frames")
     state = np.stack(tbl["observation.state"].to_numpy(zero_copy_only=False)).astype(np.float32)
     action = np.stack(tbl["action"].to_numpy(zero_copy_only=False)).astype(np.float32)
-    assert state.shape[0] == n_frames and action.shape[0] == n_frames
+    if state.shape[0] != n_frames or action.shape[0] != n_frames:
+        raise ValueError(
+            f"state/action row counts {state.shape[0]}/{action.shape[0]} "
+            f"do not match {n_frames} frames"
+        )
     print(f"state dim {state.shape[1]}, action dim {action.shape[1]}")
 
     imgs = np.zeros((n_frames, len(cameras), args.res, args.res, 3), dtype=np.uint8)
@@ -124,9 +144,10 @@ def main() -> None:
 
     # cheap content sanity: frames must not be black/constant
     sample = imgs[:: max(1, n_frames // 100)]
-    assert sample.std() > 10, f"suspicious pixel std {sample.std():.2f} — decode broken?"
+    if sample.std() <= 10:
+        raise RuntimeError(f"suspicious pixel std {sample.std():.2f} — decode broken?")
 
-    args.dst.mkdir(parents=True, exist_ok=True)
+    args.dst.parent.mkdir(parents=True, exist_ok=True)
     z = zarr.open(str(args.dst), mode="w")
     z.attrs["task"] = args.src.name          # e.g. "fold_glasses" — flows into
     z.attrs["source"] = str(args.src)        # checkpoint config for eval routing
@@ -136,7 +157,12 @@ def main() -> None:
         "imgs": (imgs, (256, len(cameras), args.res, args.res, 3)),
         "state": (state, None),
         "action": (action, None),
-        "episode_ends": (eps["dataset_to_index"].to_numpy().astype(np.int64), None),
+        "episode_ends": (
+            validate_episode_ends(
+                eps["dataset_to_index"].to_numpy().astype(np.int64), n_frames
+            ),
+            None,
+        ),
     }
     for name, (data, chunks) in arrays.items():
         a = z.create_array(name, shape=data.shape, dtype=data.dtype,
